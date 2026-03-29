@@ -5,6 +5,10 @@ from __future__ import annotations
 import numpy as np
 from fractions import Fraction
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 class PermutationScheduler:
     """Generates and manages a reproducible sequence of band permutations.
@@ -17,9 +21,9 @@ class PermutationScheduler:
         self,
         n_bands: int,
         key: int,
-        perm_rate: Fraction | None = None,
-        frame_size: int = 1024,
-        sample_rate: int = 16000,
+        perm_rate: Fraction | None,
+        frame_size: int,
+        sample_rate: int
     ):
         self.n_bands = n_bands
         self.key = key
@@ -67,6 +71,7 @@ class PermutationScheduler:
             self._inverse_perm = np.argsort(self._current_perm)
             self._last_change_frame = frame_idx
             self._pending_change = False
+            logger.debug("Permutation changed")
             return True
 
         return False

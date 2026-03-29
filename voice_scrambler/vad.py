@@ -18,14 +18,21 @@ class VoiceActivityDetector:
       2. **Manual** - A JSON file supplies ``[[start_sec, end_sec], ...]``
          pause intervals.  Manual boundaries take precedence over automatic
          detection when provided.
+
+    Sources
+    --------
+    - ECE6255 (Time-Domain Methods): Short-time energy is a primary feature 
+      for separating voiced/unvoiced speech from background silence.
+    - Parseval's Theorem: Framing the signal and calculating the sum of 
+      squares in the time domain is proportional to the energy in the frequency domain.
     """
 
     def __init__(
         self,
-        frame_size: int = 1024,
-        sample_rate: int = 16000,
-        threshold: float | None = None,
-        pauses_file: str | Path | None = None,
+        frame_size: int,
+        sample_rate: int,
+        threshold: float | None,
+        pauses_file: str | Path | None,
     ):
         self.frame_size = frame_size
         self.sample_rate = sample_rate

@@ -7,15 +7,35 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
+import matplotlib.patches as mpatches
 import soundfile as sf
 
 from .permutation import PermutationScheduler
 from .scrambler import VoiceScrambler
 from .vad import VoiceActivityDetector
 
+import logging
+
+logger = logging.getLogger(__name__)
 
 def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
-    """Read a WAV file and return (mono float64 signal, sample_rate)."""
+    """
+    Read a WAV file and return (mono float64 signal, sample_rate).
+
+    Parameters
+    ----------
+    path : str | Path
+        Path to audio file
+
+    Returns
+    -------
+    audiodata : np.ndarray
+        Audio data read in
+    samplerate : int 
+        Sample rate of audio read in
+    """
     audio, sr = sf.read(str(path), dtype="float64", always_2d=True)
     if audio.shape[1] > 1:
         audio = audio.mean(axis=1)
@@ -35,22 +55,71 @@ def process_file(
     n_bands: int,
     key: int,
     perm_rate: Fraction | None,
-    descramble: bool = False,
-    frame_size: int = 1024,
-    vad_threshold: float | None = None,
-    pauses_file: str | Path | None = None,
+    descramble: bool,
+    frame_length: float,
+    vad_threshold: float | None,
+    pauses_file: str | Path | None
 ) -> None:
-    """Scramble or descramble a WAV file end-to-end."""
+    """
+    Scramble or descramble a WAV file end-to-end. 
+
+    Parameters
+    ----------
+    input_path : str | Path
+        Path to input file
+    output_path : str | Path
+        Path to output file
+    n_bands : int
+        Number of spectral bands
+    key : int
+        RNG key for changing permutations
+    perm_rate : Fraction | None
+        Rate to change permutations
+    descramble : bool
+        Flag if decrambling audio file
+    frame_length : float
+        Frame length in seconds
+    vad_threshold : float | None
+        Vocal activity detection threshold for determining pauses to change permutation matrix
+    pauses_file : str | Path | None
+        Optional file of where pauses in vocal activity occur 
+    """
+
     audio, sr = read_wav(input_path)
+
+    frame_size = int(sr*frame_length) 
 
     # Pad to a full number of blocks so that both scrambler and
     # descrambler operate on identical block boundaries and the VAD
     # sees the same number of blocks (preserving energy per Parseval's).
-    n_blocks = (len(audio) + frame_size - 1) // frame_size
-    padded = np.zeros(n_blocks * frame_size, dtype=np.float64)
-    padded[: len(audio)] = audio
+    logger.debug(f"Padding audio with zeros to fill {int(len(audio)/frame_size)} frames")
+    padded = np.pad(audio, (0, frame_size - (len(audio) % frame_size)))
 
-    scrambler = VoiceScrambler(n_bands=n_bands, frame_size=frame_size)
+    scrambler = VoiceScrambler(n_bands=n_bands, frame_size=frame_size, sr=sr)
+
+    # Plot the original signal with the frequency bands
+    plt.figure()
+    _ = plt.specgram(padded, cmap="Greys", Fs=sr)
+    plt.title(f"Spectrogram of {input_path}")
+    plt.xlabel("Time (s)")
+    plt.ylabel("Frequency")
+
+    hz_per_bin = sr / scrambler.frame_size
+    colors = plt.cm.Set3(np.linspace(0, 1, scrambler.n_bands))
+
+    for i in range(scrambler.n_bands):
+        start_bin = 1 + (i * scrambler.band_size)
+        end_bin = start_bin + scrambler.band_size
+
+        start_hz = start_bin * hz_per_bin
+        end_hz = end_bin * hz_per_bin
+
+        plt.axhspan(start_hz, end_hz, color=colors[i], alpha=0.2, label=f"Band {i+1}")
+
+    plt.legend(loc='upper left', bbox_to_anchor=(1, 1), title="Frequency Bands")
+
+    plt.tight_layout()
+
     scheduler = PermutationScheduler(
         n_bands=n_bands, key=key, perm_rate=perm_rate,
         frame_size=frame_size, sample_rate=sr,
@@ -63,32 +132,69 @@ def process_file(
 
     result = scrambler.process(
         padded, scheduler, descramble=descramble,
-        is_pause_func=lambda fi: vad.is_pause(fi),
+        is_pause_func=vad.is_pause,
     )
+
+    plt.figure()
+    _ = plt.specgram(result, cmap="Greys", Fs=sr)
+    color_matrix = np.array(scrambler._perm_history).T
+
+    n_blocks = len(scrambler._perm_history)
+    time_edges = np.arange(n_blocks + 1) * (scrambler.frame_size / sr)
+
+    freq_edges = []
+    for i in range(scrambler.n_bands + 1):
+        bin_idx = 1 + (i * scrambler.band_size)
+        freq_edges.append(bin_idx * hz_per_bin)
+
+    discrete_cmap = ListedColormap(colors)
+
+    plt.pcolormesh(
+        time_edges, freq_edges, color_matrix, 
+        cmap=discrete_cmap, 
+        alpha=0.25,
+        shading='flat'
+    )
+
+    legend_patches = []
+
+    for i in range(scrambler.n_bands):
+        patch = mpatches.Patch(color=colors[i], alpha=0.5, label=f"Band {i+1}")
+        legend_patches.append(patch)
+
+    plt.legend(
+        handles=legend_patches, 
+        loc='upper left', 
+        bbox_to_anchor=(1.05, 1), 
+        title="Original Bands"
+    )
+
+    plt.tight_layout()
+
+    plt.title(f"Spectrogram of {output_path}")
+    plt.xlabel("Time (s)")
+    plt.ylabel("Frequency")
 
     write_wav(output_path, result, sr)
     action = "Descrambled" if descramble else "Scrambled"
-    print(f"{action} audio written to {output_path}")
+    logger.info(f"{action} audio written to {output_path}")
 
+    plt.show()
 
 def record_wav(
     output_path: str | Path,
     duration: float,
-    sample_rate: int = 16000,
+    sample_rate: int,
 ) -> None:
     """Record mono audio from the microphone and save as a WAV file."""
-    try:
-        import sounddevice as sd
-    except ImportError:
-        print("ERROR: recording requires the 'sounddevice' package.", file=sys.stderr)
-        print("Install it with:  pip install sounddevice", file=sys.stderr)
-        sys.exit(1)
+
+    import sounddevice as sd
 
     n_samples = int(duration * sample_rate)
-    print(f"Recording {duration}s at {sample_rate} Hz... ", end="", flush=True)
+
+    logger.info(f"Recording {duration}s at {sample_rate} samples per second... ")
     audio = sd.rec(n_samples, samplerate=sample_rate, channels=1, dtype="float64")
     sd.wait()
-    print("done.")
 
     write_wav(output_path, audio[:, 0], sample_rate)
-    print(f"Saved recording to {output_path}")
+    logger.info(f"Recoding complete. Saved to {output_path}")

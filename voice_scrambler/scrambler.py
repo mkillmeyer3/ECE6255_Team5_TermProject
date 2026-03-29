@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import numpy as np
+import matplotlib.pyplot as plt
+plt.set_loglevel("info") 
 from .permutation import PermutationScheduler
 
+import logging
+
+logger = logging.getLogger(__name__)
 
 class VoiceScrambler:
     """Scrambles or descrambles audio by permuting spectral bands.
@@ -20,18 +25,28 @@ class VoiceScrambler:
     n_bands : int
         Number of spectral bands to split the spectrum into.
     frame_size : int
-        FFT block length in samples.  Defaults to 1024.
+        FFT block length in samples.
+        
+    Sources
+    --------
+    - ECE6255 (Short-Time Fourier Analysis): The signal is segmented into 
+      short frames where it is assumed to be roughly stationary.
+    - *Analog scramblers for speech privacy*: Frequency-domain 
+      scrambling destroys the speech formants (spectral peaks critical for 
+      intelligibility) by rearranging frequency bands within each STFT frame.
     """
 
-    def __init__(self, n_bands: int, frame_size: int = 1024):
+    def __init__(self, n_bands: int, frame_size: int, sr : int):
         if n_bands < 2:
             raise ValueError("n_bands must be >= 2")
         self.n_bands = n_bands
         self.frame_size = frame_size
 
-        # rfft produces frame_size//2 + 1 bins.  Bins 0 (DC) and
-        # frame_size//2 (Nyquist) must stay real, so we exclude them
-        # from the permutation and only scramble the inner bins.
+        # Source: ECE6255 (Discrete Fourier Transform properties).
+        # A real-valued time-domain signal produces a conjugate-symmetric spectrum.
+        # rfft produces frame_size//2 + 1 bins. Bins 0 (DC) and frame_size//2 (Nyquist) 
+        # must remain strictly real and untouched to ensure perfect reconstruction 
+        # without introducing complex-valued artifacts in the time domain.
         n_rfft = frame_size // 2 + 1
         n_inner = n_rfft - 2  # bins 1 .. n_rfft-2
         self.band_size = n_inner // n_bands
@@ -43,6 +58,7 @@ class VoiceScrambler:
         self.usable_bins = self.band_size * n_bands
         self.n_inner = n_inner
         self.n_rfft = n_rfft
+        self.sr = sr
 
     def _permute_spectrum(self, spectrum: np.ndarray, perm: np.ndarray) -> np.ndarray:
         """Rearrange frequency bands of a single FFT frame according to *perm*.
@@ -66,8 +82,8 @@ class VoiceScrambler:
         self,
         audio: np.ndarray,
         scheduler: PermutationScheduler,
-        descramble: bool = False,
-        is_pause_func=None,
+        descramble: bool,
+        is_pause_func,
     ) -> np.ndarray:
         """Process an entire audio signal (mono, float64).
 
@@ -90,27 +106,32 @@ class VoiceScrambler:
             (the input is zero-padded if necessary).  This guarantees that
             a subsequent descramble pass sees identical block boundaries.
         """
-        n_samples = len(audio)
-        n_blocks = (n_samples + self.frame_size - 1) // self.frame_size
-        padded_len = n_blocks * self.frame_size
-        padded = np.zeros(padded_len, dtype=np.float64)
-        padded[:n_samples] = audio
+        padded = np.pad(audio, (0, self.frame_size - (len(audio) % self.frame_size)))
 
-        output = np.zeros(padded_len, dtype=np.float64)
+        n_samples = len(padded)
+        n_blocks = n_samples // self.frame_size
 
+        logger.debug(f"Received {n_samples} samples, split across {n_blocks} frames of size {self.frame_size} samples")
+       
+        # Vectorized FFT, reshapes padded data and computes the FFT in one pass
+        blocks = padded.reshape(n_blocks, self.frame_size)
+        spectra = np.fft.rfft(blocks, axis=1)
+
+        self._perm_history = []
+        
         for block_idx in range(n_blocks):
-            start = block_idx * self.frame_size
-            block = padded[start : start + self.frame_size]
-            spectrum = np.fft.rfft(block)
-
             is_pause = is_pause_func(block_idx) if is_pause_func else False
             scheduler.maybe_advance(block_idx, is_pause)
 
             perm = scheduler.inverse_perm if descramble else scheduler.current_perm
-            permuted_spectrum = self._permute_spectrum(spectrum, perm)
 
-            output[start : start + self.frame_size] = np.fft.irfft(
-                permuted_spectrum, n=self.frame_size
-            )
+            self._perm_history.append(perm.copy())
+            
+            usable = spectra[block_idx, 1 : 1 + self.usable_bins]
+            
+            bands = usable.reshape(self.n_bands, self.band_size)
+            bands[:] = bands[perm]
 
-        return output
+        output_blocks = np.fft.irfft(spectra, n=self.frame_size, axis=1)
+        
+        return output_blocks.ravel()
