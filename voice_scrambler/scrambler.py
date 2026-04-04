@@ -1,10 +1,9 @@
 """Core STFT-based voice scrambler and descrambler."""
 
 from __future__ import annotations
+from email.mime import audio
 
 import numpy as np
-import matplotlib.pyplot as plt
-plt.set_loglevel("info") 
 from .permutation import PermutationScheduler
 
 import logging
@@ -106,32 +105,36 @@ class VoiceScrambler:
             (the input is zero-padded if necessary).  This guarantees that
             a subsequent descramble pass sees identical block boundaries.
         """
-        padded = np.pad(audio, (0, self.frame_size - (len(audio) % self.frame_size)))
+        # add_padding = (self.frame_size - (len(audio) % self.frame_size)) % self.frame_size
+        # padded = np.pad(audio, (0, add_padding))
+        # logger.debug(f"Input audio length: {len(audio)}, padded to {len(padded)} with {add_padding} zeros")
 
-        n_samples = len(padded)
+        n_samples = len(audio)
         n_blocks = n_samples // self.frame_size
 
         logger.debug(f"Received {n_samples} samples, split across {n_blocks} frames of size {self.frame_size} samples")
-       
-        # Vectorized FFT, reshapes padded data and computes the FFT in one pass
-        blocks = padded.reshape(n_blocks, self.frame_size)
-        spectra = np.fft.rfft(blocks, axis=1)
-
+           
         self._perm_history = []
         
+        output = np.zeros(n_samples, dtype=np.float64)
+
         for block_idx in range(n_blocks):
+            start = block_idx * self.frame_size
+            block = audio[start : start + self.frame_size]
+
+            spectrum = np.fft.rfft(block)
+            
             is_pause = is_pause_func(block_idx) if is_pause_func else False
             scheduler.maybe_advance(block_idx, is_pause)
 
             perm = scheduler.inverse_perm if descramble else scheduler.current_perm
-
             self._perm_history.append(perm.copy())
             
-            usable = spectra[block_idx, 1 : 1 + self.usable_bins]
-            
-            bands = usable.reshape(self.n_bands, self.band_size)
-            bands[:] = bands[perm]
+            permuted_spectrum = self._permute_spectrum(spectrum, perm)
+            output[start : start + self.frame_size] = np.fft.irfft(
+                permuted_spectrum, n=self.frame_size
+            )
 
-        output_blocks = np.fft.irfft(spectra, n=self.frame_size, axis=1)
-        
-        return output_blocks.ravel()
+        return output
+    
+    

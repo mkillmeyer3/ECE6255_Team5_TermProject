@@ -6,6 +6,11 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
+import logging
+
+logger = logging.getLogger(__name__)
+logging.getLogger('matplotlib').setLevel(logging.CRITICAL)
+
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
@@ -16,9 +21,8 @@ from .permutation import PermutationScheduler
 from .scrambler import VoiceScrambler
 from .vad import VoiceActivityDetector
 
-import logging
+from pystoi import stoi
 
-logger = logging.getLogger(__name__)
 
 def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
     """
@@ -92,8 +96,9 @@ def process_file(
     # Pad to a full number of blocks so that both scrambler and
     # descrambler operate on identical block boundaries and the VAD
     # sees the same number of blocks (preserving energy per Parseval's).
-    logger.debug(f"Padding audio with zeros to fill {int(len(audio)/frame_size)} frames")
-    padded = np.pad(audio, (0, frame_size - (len(audio) % frame_size)))
+    add_padding = (frame_size - (len(audio) % frame_size))
+    logger.debug(f"Input audio length: {len(audio)}, padded with {add_padding} zeros to fill {int(len(audio)/frame_size)} frames")
+    padded = np.pad(audio, (0, add_padding))
 
     scrambler = VoiceScrambler(n_bands=n_bands, frame_size=frame_size, sr=sr)
 
@@ -133,7 +138,9 @@ def process_file(
     result = scrambler.process(
         padded, scheduler, descramble=descramble,
         is_pause_func=vad.is_pause,
-    )
+    )[:-add_padding] # remove padding
+
+    logger.debug(f"Trimmed {add_padding} padding samples from output, resulting in {len(result)} samples")
 
     plt.figure()
     _ = plt.specgram(result, cmap="Greys", Fs=sr)
@@ -177,7 +184,7 @@ def process_file(
 
     write_wav(output_path, result, sr)
     action = "Descrambled" if descramble else "Scrambled"
-    logger.info(f"{action} audio written to {output_path}")
+    logger.info(f"{len(result)} samples of {action} audio written to {output_path}")
 
     plt.show()
 
