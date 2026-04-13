@@ -44,11 +44,19 @@ def build_parser() -> argparse.ArgumentParser:
     parent.add_argument("--vad-threshold", type=float, help="VAD energy threshold. When 'None' uses adaptive threshold (20th percentile of block energies)")
     parent.add_argument("--pauses", type=Path, help="Path to JSON manual pauses boundaries in form '[[start_sec, end_sec], ...].'")
 
+    parent.add_argument("--plot-bands", action="store_true", help="Plot the spectrogram with frequency bands highlighted.")
+
     # Subcommands
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("scramble", parents=[parent], help="Scramble a WAV file", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     sub.add_parser("descramble", parents=[parent], help="Descramble a WAV file", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+        
+    sub_eval = sub.add_parser("evaluate", help="Evaluate STOI intelligibility metric between two WAV files.", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    sub_eval.add_argument("-r", "--reference", type=Path, required=True, help="Path to reference WAV file.")
+    sub_eval.add_argument("-d", "--degraded", type=Path, required=True, help="Path to degraded WAV file.")
 
+    sub.add_parser("evaluate-corpus", parents=[parent], help="Evaluate STOI scores for all matching WAV files in the given directories.", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    
     # Record subcommand
     rec = sub.add_parser("record", help="Record audio from the microphone to a WAV file.", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     rec.add_argument("-o", "--output", required=True, type=Path, help="Path to output WAV file.")
@@ -74,6 +82,18 @@ def main(argv: list[str] | None = None) -> None:
             duration=args.duration,
             sample_rate=args.sample_rate
         )
+    elif args.command in ["evaluate", "evaluate-corpus"]:
+        from .evaluation import Evaluator
+        evaluator = Evaluator(args.bands, args.key, args.perm_rate, (args.command == "descramble"), args.frame_len, args.vad_threshold, args.plot_bands)
+
+        if args.command == "evaluate-corpus":
+            scores = evaluator.evaluate_corpus(args.input, args.output)
+            for filename, score in scores.items():
+                print(f"{filename}: STOI score = {score:.6f}")
+            print(f"Average STOI: {sum(scores.values()) / len(scores):.6f}")
+        else:
+            score = evaluator.evaluate_stoi(args.reference, args.degraded)
+            print(f"STOI score: {score:.6f}")
     else:
         if not args.input.exists():
             raise FileNotFoundError(f"Cannot find path '{args.input}' because is does not exist.")
@@ -88,6 +108,7 @@ def main(argv: list[str] | None = None) -> None:
             descramble=(args.command == "descramble"),
             frame_length=args.frame_len,
             vad_threshold=args.vad_threshold,
-            pauses_file=args.pauses
+            pauses_file=args.pauses,
+            plot=args.plot_bands
         )
 

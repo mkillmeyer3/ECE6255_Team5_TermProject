@@ -8,11 +8,15 @@ from pathlib import Path
 
 import logging
 
+from scipy import signal
+
 logger = logging.getLogger(__name__)
 logging.getLogger('matplotlib').setLevel(logging.CRITICAL)
 
+from matplotlib.legend_handler import HandlerTuple
 import numpy as np
 import matplotlib.pyplot as plt
+import matplotlib as mpl
 from matplotlib.colors import ListedColormap
 import matplotlib.patches as mpatches
 import soundfile as sf
@@ -20,9 +24,6 @@ import soundfile as sf
 from .permutation import PermutationScheduler
 from .scrambler import VoiceScrambler
 from .vad import VoiceActivityDetector
-
-from pystoi import stoi
-
 
 def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
     """
@@ -50,6 +51,12 @@ def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
 
 def write_wav(path: str | Path, audio: np.ndarray, sample_rate: int) -> None:
     """Write a mono float64 signal to a WAV file."""
+
+    # Normalize and ensure 16 bit range to prevent clipping and maintain compatibility with common audio players
+    max_val = np.max(np.abs(audio))
+    if max_val > 0:
+        audio = audio / max_val * 0.99
+
     sf.write(str(path), audio, sample_rate, subtype="PCM_16")
 
 
@@ -62,7 +69,8 @@ def process_file(
     descramble: bool,
     frame_length: float,
     vad_threshold: float | None,
-    pauses_file: str | Path | None
+    pauses_file: str | Path | None,
+    plot: bool
 ) -> None:
     """
     Scramble or descramble a WAV file end-to-end. 
@@ -101,29 +109,31 @@ def process_file(
     padded = np.pad(audio, (0, add_padding))
 
     scrambler = VoiceScrambler(n_bands=n_bands, frame_size=frame_size, sr=sr)
+    
+    hz_per_bin = None # will be used for plotting if enabled
+    if plot:
+        # Plot the original signal with the frequency bands
+        plt.figure()
+        _ = plt.specgram(padded, cmap="Greys", Fs=sr)
+        plt.title(f"Spectrogram of {input_path}")
+        plt.xlabel("Time (s)")
+        plt.ylabel("Frequency")
 
-    # Plot the original signal with the frequency bands
-    plt.figure()
-    _ = plt.specgram(padded, cmap="Greys", Fs=sr)
-    plt.title(f"Spectrogram of {input_path}")
-    plt.xlabel("Time (s)")
-    plt.ylabel("Frequency")
+        hz_per_bin = sr / scrambler.frame_size
+        colors = plt.cm.Set3(np.linspace(0, 1, scrambler.n_bands)) # type: ignore
 
-    hz_per_bin = sr / scrambler.frame_size
-    colors = plt.cm.Set3(np.linspace(0, 1, scrambler.n_bands))
+        for i in range(scrambler.n_bands):
+            start_bin = 1 + (i * scrambler.band_size)
+            end_bin = start_bin + scrambler.band_size
 
-    for i in range(scrambler.n_bands):
-        start_bin = 1 + (i * scrambler.band_size)
-        end_bin = start_bin + scrambler.band_size
+            start_hz = start_bin * hz_per_bin
+            end_hz = end_bin * hz_per_bin
 
-        start_hz = start_bin * hz_per_bin
-        end_hz = end_bin * hz_per_bin
+            plt.axhspan(start_hz, end_hz, color=colors[i], alpha=0.2, label=f"Band {i+1}")
 
-        plt.axhspan(start_hz, end_hz, color=colors[i], alpha=0.2, label=f"Band {i+1}")
+        plt.legend(loc='upper left', bbox_to_anchor=(1, 1), title="Frequency Bands")
 
-    plt.legend(loc='upper left', bbox_to_anchor=(1, 1), title="Frequency Bands")
-
-    plt.tight_layout()
+        plt.tight_layout()
 
     scheduler = PermutationScheduler(
         n_bands=n_bands, key=key, perm_rate=perm_rate,
@@ -142,45 +152,75 @@ def process_file(
 
     logger.debug(f"Trimmed {add_padding} padding samples from output, resulting in {len(result)} samples")
 
-    plt.figure()
-    _ = plt.specgram(result, cmap="Greys", Fs=sr)
-    color_matrix = np.array(scrambler._perm_history).T
+    if plot and hz_per_bin is not None:
+        # Plot the VAD-detected pauses and permutation changes on top of the spectrogram
+        mask = vad.get_pause_mask(int(np.ceil(len(audio)/frame_size)))
 
-    n_blocks = len(scrambler._perm_history)
-    time_edges = np.arange(n_blocks + 1) * (scrambler.frame_size / sr)
+        spans = [ ]
+        last_frame = False
+        start_time = 0 
+        end_time = 0
+        for i, frame in enumerate(mask):
+            if frame:
+                if not last_frame:
+                    start_time = i*frame_size/sr
+            else:
+                if last_frame:
+                    end_time = (i-1)*frame_size/sr
+                    spans.append((start_time, end_time))
+            last_frame = frame
 
-    freq_edges = []
-    for i in range(scrambler.n_bands + 1):
-        bin_idx = 1 + (i * scrambler.band_size)
-        freq_edges.append(bin_idx * hz_per_bin)
+        fig, ax = plt.subplots()
+        time = np.arange(0, len(audio)/sr, 1/sr)
+        signal_handle, = plt.plot(time, audio, label='Voice Signal', color=(23/255,21/255,67/255))
+        span_handles = []
+        for xmin, xmax in spans:
+            span_handles.append(plt.axvspan(xmin, xmax, label='Quiet Zones', color=(179/255,163/255,105/255)))
+        ax.legend([(signal_handle,), tuple(span_handles)], ['Voice Signal', 'Quiet Zones'], numpoints=1, handler_map={tuple: HandlerTuple(ndivide=None)})
+        plt.xlabel('Time (s)')
+        plt.ylabel('Amplitude')
+        plt.title('Voice Activity Detection')
 
-    discrete_cmap = ListedColormap(colors)
 
-    plt.pcolormesh(
-        time_edges, freq_edges, color_matrix, 
-        cmap=discrete_cmap, 
-        alpha=0.25,
-        shading='flat'
-    )
+        plt.figure()
+        _ = plt.specgram(result, cmap="Greys", Fs=sr)
+        color_matrix = np.array(scrambler._perm_history).T
 
-    legend_patches = []
+        n_blocks = len(scrambler._perm_history)
+        time_edges = np.arange(n_blocks + 1) * (scrambler.frame_size / sr)
 
-    for i in range(scrambler.n_bands):
-        patch = mpatches.Patch(color=colors[i], alpha=0.5, label=f"Band {i+1}")
-        legend_patches.append(patch)
+        freq_edges = []
+        for i in range(scrambler.n_bands + 1):
+            bin_idx = 1 + (i * scrambler.band_size)
+            freq_edges.append(bin_idx * hz_per_bin)
 
-    plt.legend(
-        handles=legend_patches, 
-        loc='upper left', 
-        bbox_to_anchor=(1.05, 1), 
-        title="Original Bands"
-    )
+        discrete_cmap = ListedColormap(colors) # type: ignore
 
-    plt.tight_layout()
+        plt.pcolormesh(
+            time_edges, freq_edges, color_matrix, 
+            cmap=discrete_cmap, 
+            alpha=0.25,
+            shading='flat'
+        )
 
-    plt.title(f"Spectrogram of {output_path}")
-    plt.xlabel("Time (s)")
-    plt.ylabel("Frequency")
+        legend_patches = []
+
+        for i in range(scrambler.n_bands):
+            patch = mpatches.Patch(color=colors[i], alpha=0.5, label=f"Band {i+1}") # type: ignore
+            legend_patches.append(patch)
+
+        plt.legend(
+            handles=legend_patches, 
+            loc='upper left', 
+            bbox_to_anchor=(1.05, 1), 
+            title="Original Bands"
+        )
+
+        plt.tight_layout()
+
+        plt.title(f"Spectrogram of {output_path}")
+        plt.xlabel("Time (s)")
+        plt.ylabel("Frequency")
 
     write_wav(output_path, result, sr)
     action = "Descrambled" if descramble else "Scrambled"
